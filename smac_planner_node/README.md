@@ -1,7 +1,7 @@
 # smac_planner_node
 
 A standalone **Hybrid-A\*** planner node that reuses
-[`nav2_smac_planner`](../navigation2/nav2_smac_planner)'s templated A\* core
+[`nav2_smac_planner`](../nav2_smac_planner)'s templated A\* core
 (`AStarAlgorithm<NodeHybrid>`) **without** the rest of the Nav2 stack — no
 `Costmap2DROS`, no costmap layers, no lifecycle/planner-server machinery.
 

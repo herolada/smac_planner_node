@@ -1,2 +1,6 @@
 *.pyc
-CLAUDE.md
+__pycache__/
+
+# personal Claude Code settings
+.claude/settings.local.json
+**/.claude/settings.local.json
