@@ -6,8 +6,8 @@
   <description>
     Standalone Hybrid-A* planner node. Wraps nav2_smac_planner's templated A*
     (AStarAlgorithm&lt;NodeHybrid&gt;) behind a ComputePathToPose action server,
-    building its planning costmap from a traversability PointCloud2 instead of
-    the full Nav2 costmap/lifecycle stack.
+    building its planning costmap from a traversability PointCloud2 or a
+    per-heading feasibility GridMap instead of the full Nav2 costmap/lifecycle stack.
   </description>
   <maintainer email="herold.adam7@gmail.com">Adam Herold</maintainer>
   <license>Apache-2.0</license>
@@ -15,6 +15,9 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
 
   <depend>geometry_msgs</depend>
+  <depend>grid_map_core</depend>
+  <depend>grid_map_msgs</depend>
+  <depend>grid_map_ros</depend>
   <depend>nav2_costmap_2d</depend>
   <depend>nav2_msgs</depend>
   <depend>nav2_smac_planner</depend>

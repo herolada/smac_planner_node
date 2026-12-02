@@ -3,6 +3,9 @@ project(smac_planner_node)
 
 find_package(ament_cmake REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(grid_map_core REQUIRED)
+find_package(grid_map_msgs REQUIRED)
+find_package(grid_map_ros REQUIRED)
 find_package(nav2_costmap_2d REQUIRED)
 find_package(nav2_msgs REQUIRED)
 find_package(nav2_smac_planner REQUIRED)
@@ -31,8 +34,13 @@ target_include_directories(smac_planner_node
   PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
 )
+# grid_map_ros exports plain variables, not targets
+target_include_directories(smac_planner_node SYSTEM PRIVATE ${grid_map_ros_INCLUDE_DIRS})
 target_link_libraries(smac_planner_node
   ${geometry_msgs_TARGETS}
+  ${grid_map_msgs_TARGETS}
+  ${grid_map_ros_LIBRARIES}
+  grid_map_core::grid_map_core
   ${nav2_msgs_TARGETS}
   ${nav_msgs_TARGETS}
   ${sensor_msgs_TARGETS}

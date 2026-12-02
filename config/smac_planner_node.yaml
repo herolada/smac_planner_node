@@ -3,7 +3,15 @@ smac_planner_node:
     use_sim_time: false
 
     # Interfaces / frames
+    # Input: "pointcloud" (scalar traversability PointCloud2, the costmap section below) or
+    # "heading_gridmap" (terrain_value_field's per-heading feasibility GridMap: layers
+    # heading_00..NN, 0 free / 0.5 unknown / 1 blocked; the robot body is already in it, so
+    # robot_radius and lethal_threshold are unused). For heading_gridmap, `resolution` must equal
+    # the GridMap's and angle_quantization_bins should be a multiple of its heading count.
+    input_type: "pointcloud"
     traversability_topic: "/terrain_map"
+    heading_layer_prefix: "heading_"
+    heading_conservative: false     # true: a search heading between two map headings needs both free
     action_name: "compute_path_to_pose"
     robot_base_frame: "base_link"
     transform_tolerance: 0.1

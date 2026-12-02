@@ -16,15 +16,17 @@
 //
 // This node drives nav2_smac_planner's templated A* (AStarAlgorithm<NodeHybrid>)
 // directly, without the rest of the Nav2 stack (no Costmap2DROS, no lifecycle
-// manager, no planner server). It builds its planning costmap from a
-// traversability PointCloud2 and exposes planning through a ComputePathToPose
-// action server (geometry_msgs/PoseStamped goal in, nav_msgs/Path out).
+// manager, no planner server). It builds its planning costmap either from a
+// traversability PointCloud2 or from a per-heading feasibility GridMap
+// (input_type), and exposes planning through a ComputePathToPose action server
+// (geometry_msgs/PoseStamped goal in, nav_msgs/Path out).
 //
 // The planner-specific logic mirrors nav2_smac_planner/src/smac_planner_hybrid.cpp
 // as closely as makes sense for a costmap-stack-free node.
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -39,6 +41,8 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "grid_map_msgs/msg/grid_map.hpp"
+#include "grid_map_ros/GridMapRosConverter.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
@@ -62,6 +66,8 @@
 #include "nav2_smac_planner/utils.hpp"
 #include "nav2_core/planner_exceptions.hpp"
 
+#include "smac_planner_node/heading_collision_checker.hpp"
+
 namespace smac_planner_node
 {
 
@@ -78,8 +84,7 @@ class SmacPlannerNode : public rclcpp::Node
 {
 public:
   explicit SmacPlannerNode(const rclcpp::NodeOptions & options)
-  : rclcpp::Node("smac_planner_node", options),
-    _collision_checker(nullptr, 1, nullptr)
+  : rclcpp::Node("smac_planner_node", options)
   {
     declareAndGetParameters();
     initializePlanner();
@@ -87,9 +92,17 @@ public:
     _tf_buffer = std::make_shared<tf2_ros::Buffer>(this->get_clock());
     _tf_listener = std::make_shared<tf2_ros::TransformListener>(*_tf_buffer);
 
-    _traversability_sub = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-      _traversability_topic, rclcpp::SensorDataQoS(),
-      std::bind(&SmacPlannerNode::traversabilityCallback, this, std::placeholders::_1));
+    if (_heading_input) {
+      // The feasibility GridMap is large (MBs) and published reliably by terrain_value_field;
+      // a depth-1 reliable subscription keeps only the latest.
+      _heading_map_sub = this->create_subscription<grid_map_msgs::msg::GridMap>(
+        _traversability_topic, rclcpp::QoS(1),
+        std::bind(&SmacPlannerNode::headingMapCallback, this, std::placeholders::_1));
+    } else {
+      _traversability_sub = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+        _traversability_topic, rclcpp::SensorDataQoS(),
+        std::bind(&SmacPlannerNode::traversabilityCallback, this, std::placeholders::_1));
+    }
 
     _plan_publisher = this->create_publisher<nav_msgs::msg::Path>("~/plan", 1);
     _unsmoothed_plan_publisher = this->create_publisher<nav_msgs::msg::Path>("~/plan_unsmoothed", 1);
@@ -108,8 +121,8 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "smac_planner_node ready. Listening for traversability on '%s', "
-      "serving ComputePathToPose on '%s'.",
+      "smac_planner_node ready. Listening for %s on '%s', serving ComputePathToPose on '%s'.",
+      _heading_input ? "a per-heading feasibility GridMap" : "a traversability PointCloud2",
       _traversability_topic.c_str(), _action_name.c_str());
   }
 
@@ -130,6 +143,27 @@ private:
     _action_name = declare_parameter<std::string>("action_name", "compute_path_to_pose");
     _robot_base_frame = declare_parameter<std::string>("robot_base_frame", "base_link");
     _transform_tolerance = declare_parameter<double>("transform_tolerance", 0.1);
+
+    // What traversability_topic carries:
+    //  - "pointcloud": a PointCloud2 with a scalar traversability field (see below);
+    //  - "heading_gridmap": a grid_map_msgs/GridMap with one trinary layer per heading
+    //    (terrain_value_field's ~/feasibility: 0 free, 0.5 blocked only by uncertainty -> unknown,
+    //    1 blocked), layers <heading_layer_prefix>00 .. NN, heading bin h = yaw h * 2pi / N.
+    const std::string input_type = declare_parameter<std::string>("input_type", "pointcloud");
+    if (input_type == "heading_gridmap") {
+      _heading_input = true;
+    } else {
+      if (input_type != "pointcloud") {
+        RCLCPP_WARN(
+          get_logger(), "Unknown input_type '%s' (pointcloud, heading_gridmap); using pointcloud.",
+          input_type.c_str());
+      }
+      _heading_input = false;
+    }
+    _heading_layer_prefix = declare_parameter<std::string>("heading_layer_prefix", "heading_");
+    // A search heading between two map headings: false = the nearest one decides (ties go
+    // counter-clockwise); true = both must allow the pose.
+    _heading_conservative = declare_parameter<bool>("heading_conservative", false);
 
     // Costmap construction from the traversability point cloud
     _traversability_field =
@@ -282,7 +316,8 @@ private:
     for (unsigned int i = 0; i != _angle_quantizations; ++i) {
       _angles.push_back(static_cast<float>(_angle_bin_size) * i);
     }
-    _collision_checker = nav2_smac_planner::GridCollisionChecker(nullptr, _angles);
+    _collision_checker =
+      std::make_unique<HeadingCollisionChecker>(_angles, _angle_quantizations);
 
     _a_star =
       std::make_unique<nav2_smac_planner::AStarAlgorithm<nav2_smac_planner::NodeHybrid>>(
@@ -470,19 +505,7 @@ private:
 
     // Expand the bounds to enclose a minimum robot-centered rectangle, if configured
     // (costmap_width/height <= 0 disables this and leaves the cloud-only bounds above).
-    if (_costmap_width > 0.0 && _costmap_height > 0.0) {
-      // costmap_center_x/y are offsets in the robot's own frame (e.g. positive x shifts
-      // the minimum rectangle ahead of the robot), rotated into the cloud's (global) frame.
-      const double yaw = tf2::getYaw(robot_pose.pose.orientation);
-      const double center_x = robot_pose.pose.position.x +
-        std::cos(yaw) * _costmap_center_x - std::sin(yaw) * _costmap_center_y;
-      const double center_y = robot_pose.pose.position.y +
-        std::sin(yaw) * _costmap_center_x + std::cos(yaw) * _costmap_center_y;
-      min_x = std::min(min_x, center_x - _costmap_width / 2.0);
-      max_x = std::max(max_x, center_x + _costmap_width / 2.0);
-      min_y = std::min(min_y, center_y - _costmap_height / 2.0);
-      max_y = std::max(max_y, center_y + _costmap_height / 2.0);
-    }
+    expandToRobotRectangle(robot_pose, min_x, max_x, min_y, max_y);
 
     // Pad every side so the outermost points/rectangle aren't flush with the costmap edge.
     min_x -= _costmap_margin_x;
@@ -523,6 +546,213 @@ private:
       costmap->setCost(mx, my, costFromTraversability(*pt));
     }
 
+    return costmap;
+  }
+
+  // Expands [min, max] bounds to also enclose the minimum robot-centered rectangle, if
+  // costmap_width/height are both > 0. costmap_center_x/y are offsets in the robot's own frame
+  // (e.g. positive x shifts the rectangle ahead of the robot), rotated into the global frame.
+  void expandToRobotRectangle(
+    const geometry_msgs::msg::PoseStamped & robot_pose,
+    double & min_x, double & max_x, double & min_y, double & max_y) const
+  {
+    if (!(_costmap_width > 0.0 && _costmap_height > 0.0)) {
+      return;
+    }
+    const double yaw = tf2::getYaw(robot_pose.pose.orientation);
+    const double center_x = robot_pose.pose.position.x +
+      std::cos(yaw) * _costmap_center_x - std::sin(yaw) * _costmap_center_y;
+    const double center_y = robot_pose.pose.position.y +
+      std::sin(yaw) * _costmap_center_x + std::cos(yaw) * _costmap_center_y;
+    min_x = std::min(min_x, center_x - _costmap_width / 2.0);
+    max_x = std::max(max_x, center_x + _costmap_width / 2.0);
+    min_y = std::min(min_y, center_y - _costmap_height / 2.0);
+    max_y = std::max(max_y, center_y + _costmap_height / 2.0);
+  }
+
+  // ----------------------------------------------------------------------- //
+  // Per-heading feasibility GridMap -> heading map + 2D costmap
+  // ----------------------------------------------------------------------- //
+  void headingMapCallback(const grid_map_msgs::msg::GridMap::SharedPtr msg)
+  {
+    auto heading_map = std::make_shared<HeadingMap>();
+    auto costmap = buildHeadingMap(*msg, *heading_map);
+    if (!costmap) {
+      return;
+    }
+    publishCostmap(*costmap, msg->header.frame_id);
+    std::lock_guard<std::mutex> lock(_costmap_mutex);
+    _costmap = std::move(costmap);
+    _heading_map = std::move(heading_map);
+    _global_frame = msg->header.frame_id;
+  }
+
+  // Fills `heading_map` from the GridMap's heading layers and returns the matching 2D costmap,
+  // or nullptr on failure. Both cover the GridMap's extent, grown (on the GridMap's own cell
+  // lattice, so cells stay aligned) to the minimum robot rectangle and margins; cells the
+  // GridMap does not cover are unknown.
+  //
+  // The 2D costmap is what A* sizes itself by, what the obstacle heuristic searches and what
+  // the smoother checks, so it must never be more restrictive than the heading map: a cell is
+  // lethal only if every heading is lethal there, free if any heading is free, and otherwise
+  // unknown. Unknown is written as MAX_NON_OBSTACLE_COST when allow_unknown is set, because the
+  // obstacle heuristic treats NO_INFORMATION as an obstacle and would otherwise route around
+  // ground the search itself may drive through (A* charges such a pose 255/252 of the
+  // max cost, so 252 keeps the heuristic consistent with the search).
+  std::shared_ptr<nav2_costmap_2d::Costmap2D> buildHeadingMap(
+    const grid_map_msgs::msg::GridMap & msg, HeadingMap & heading_map)
+  {
+    // Heading layers: <prefix><index>, indices 0 .. N-1 all present.
+    std::vector<std::string> layer_names;
+    std::vector<int> layer_index;
+    for (const auto & name : msg.layers) {
+      if (name.rfind(_heading_layer_prefix, 0) != 0) {
+        continue;
+      }
+      const std::string suffix = name.substr(_heading_layer_prefix.size());
+      if (suffix.empty() ||
+        !std::all_of(
+          suffix.begin(), suffix.end(),
+          [](char c) {return std::isdigit(static_cast<unsigned char>(c)) != 0;}))
+      {
+        continue;  // e.g. heading_mean
+      }
+      layer_names.push_back(name);
+      layer_index.push_back(std::stoi(suffix));
+    }
+    const unsigned int n_headings = static_cast<unsigned int>(layer_names.size());
+    if (n_headings == 0) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "Feasibility GridMap has no '%s<N>' layers; skipping it.", _heading_layer_prefix.c_str());
+      return nullptr;
+    }
+    std::vector<std::string> by_heading(n_headings);
+    for (size_t i = 0; i < layer_names.size(); ++i) {
+      if (layer_index[i] < 0 || layer_index[i] >= static_cast<int>(n_headings) ||
+        !by_heading[layer_index[i]].empty())
+      {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 5000,
+          "Feasibility GridMap heading layers are not numbered 0..%u; skipping it.",
+          n_headings - 1);
+        return nullptr;
+      }
+      by_heading[layer_index[i]] = layer_names[i];
+    }
+    if (_angle_quantizations % n_headings != 0) {
+      RCLCPP_WARN_ONCE(
+        get_logger(),
+        "angle_quantization_bins (%u) is not a multiple of the feasibility map's %u headings; "
+        "search headings will be checked against the nearest map heading.",
+        _angle_quantizations, n_headings);
+    }
+
+    // The search's motion primitives and lengths are in cells of `resolution`, fixed at startup.
+    const double res = msg.info.resolution;
+    if (std::abs(res - _costmap_resolution) > 1e-6 * std::max(1.0, _costmap_resolution)) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "Feasibility GridMap resolution %.4f m differs from the 'resolution' parameter %.4f m; "
+        "skipping it. Set 'resolution' to the map's.", res, _costmap_resolution);
+      return nullptr;
+    }
+
+    grid_map::GridMap map;
+    if (!grid_map::GridMapRosConverter::fromMessage(msg, map, by_heading, false, false)) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "Could not convert the feasibility GridMap; skipping it.");
+      return nullptr;
+    }
+    const grid_map::Size gm_size = map.getSize();
+    if (gm_size(0) <= 0 || gm_size(1) <= 0) {
+      return nullptr;
+    }
+
+    // Bounds of the GridMap (cell edges), then grown by whole cells to the robot rectangle and
+    // margins, so the costmap's cells coincide with the GridMap's.
+    const grid_map::Position center = map.getPosition();
+    const grid_map::Length length = map.getLength();
+    const double gm_min_x = center.x() - 0.5 * length.x();
+    const double gm_min_y = center.y() - 0.5 * length.y();
+    const double gm_max_x = center.x() + 0.5 * length.x();
+    const double gm_max_y = center.y() + 0.5 * length.y();
+    double min_x = gm_min_x, max_x = gm_max_x, min_y = gm_min_y, max_y = gm_max_y;
+
+    if (_costmap_width > 0.0 && _costmap_height > 0.0) {
+      geometry_msgs::msg::PoseStamped robot_pose;
+      if (!getRobotPose(msg.header.frame_id, robot_pose)) {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 5000,
+          "Could not look up robot pose in '%s'; skipping costmap update.",
+          msg.header.frame_id.c_str());
+        return nullptr;
+      }
+      expandToRobotRectangle(robot_pose, min_x, max_x, min_y, max_y);
+    }
+    min_x -= _costmap_margin_x;
+    max_x += _costmap_margin_x;
+    min_y -= _costmap_margin_y;
+    max_y += _costmap_margin_y;
+
+    const auto cells_beyond = [res](double outer, double inner) {
+        return static_cast<unsigned int>(std::max(0.0, std::ceil((outer - inner) / res - 1e-6)));
+      };
+    const unsigned int pad_left = cells_beyond(gm_min_x, min_x);
+    const unsigned int pad_right = cells_beyond(max_x, gm_max_x);
+    const unsigned int pad_bottom = cells_beyond(gm_min_y, min_y);
+    const unsigned int pad_top = cells_beyond(max_y, gm_max_y);
+    const unsigned int size_x = static_cast<unsigned int>(gm_size(0)) + pad_left + pad_right;
+    const unsigned int size_y = static_cast<unsigned int>(gm_size(1)) + pad_bottom + pad_top;
+    const double origin_x = gm_min_x - pad_left * res;
+    const double origin_y = gm_min_y - pad_bottom * res;
+
+    heading_map.reset(size_x, size_y, n_headings);
+    std::vector<const grid_map::Matrix *> layers(n_headings);
+    for (unsigned int h = 0; h < n_headings; ++h) {
+      layers[h] = &map[by_heading[h]];
+    }
+
+    // Every GridMap cell, by its centre (robust to grid_map's circular-buffer start index).
+    grid_map::Position pos;
+    for (grid_map::GridMapIterator it(map); !it.isPastEnd(); ++it) {
+      const grid_map::Index index = *it;
+      map.getPosition(index, pos);
+      const double fx = (pos.x() - origin_x) / res;
+      const double fy = (pos.y() - origin_y) / res;
+      if (fx < 0.0 || fy < 0.0) {
+        continue;
+      }
+      const auto mx = static_cast<unsigned int>(fx);
+      const auto my = static_cast<unsigned int>(fy);
+      if (mx >= size_x || my >= size_y) {
+        continue;
+      }
+      unsigned char * c = heading_map.cell(mx, my);
+      for (unsigned int h = 0; h < n_headings; ++h) {
+        c[h] = costFromFeasibility((*layers[h])(index(0), index(1)));
+      }
+    }
+
+    // The 2D costmap: the most permissive heading per cell.
+    const unsigned char unknown_2d = _allow_unknown ?
+      static_cast<unsigned char>(nav2_smac_planner::MAX_NON_OBSTACLE_COST) :
+      nav2_costmap_2d::LETHAL_OBSTACLE;
+    auto costmap = std::make_shared<nav2_costmap_2d::Costmap2D>(
+      size_x, size_y, res, origin_x, origin_y, unknown_2d);
+    for (unsigned int my = 0; my < size_y; ++my) {
+      for (unsigned int mx = 0; mx < size_x; ++mx) {
+        const unsigned char * c = heading_map.cell(mx, my);
+        bool any_free = false, any_unknown = false;
+        for (unsigned int h = 0; h < n_headings; ++h) {
+          any_free |= c[h] == nav2_costmap_2d::FREE_SPACE;
+          any_unknown |= c[h] == nav2_costmap_2d::NO_INFORMATION;
+        }
+        costmap->setCost(
+          mx, my, any_free ? nav2_costmap_2d::FREE_SPACE :
+          (any_unknown ? unknown_2d : nav2_costmap_2d::LETHAL_OBSTACLE));
+      }
+    }
     return costmap;
   }
 
@@ -567,10 +797,12 @@ private:
 
     // Snapshot the latest costmap and its frame.
     std::shared_ptr<nav2_costmap_2d::Costmap2D> costmap;
+    std::shared_ptr<const HeadingMap> heading_map;
     std::string global_frame;
     {
       std::lock_guard<std::mutex> lock(_costmap_mutex);
       costmap = _costmap;
+      heading_map = _heading_map;
       global_frame = _global_frame;
     }
     if (!costmap) {
@@ -618,8 +850,8 @@ private:
     uint16_t error_code = ComputePathToPose::Result::NONE;
     std::string error_msg;
     const bool ok = createPlan(
-      start_pose, goal_pose, costmap, global_frame, cancel_checker, path, error_code, error_msg,
-      goal_heading_mode);
+      start_pose, goal_pose, costmap, heading_map, global_frame, cancel_checker, path, error_code,
+      error_msg, goal_heading_mode);
 
     if (goal_handle->is_canceling()) {
       result->error_code = ComputePathToPose::Result::UNKNOWN;
@@ -718,6 +950,7 @@ private:
     const geometry_msgs::msg::PoseStamped & start,
     const geometry_msgs::msg::PoseStamped & goal,
     const std::shared_ptr<nav2_costmap_2d::Costmap2D> & costmap,
+    const std::shared_ptr<const HeadingMap> & heading_map,
     const std::string & global_frame,
     std::function<bool()> cancel_checker,
     nav_msgs::msg::Path & plan,
@@ -728,12 +961,14 @@ private:
     _plan_start = std::chrono::steady_clock::now();
     std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(costmap->getMutex()));
 
-    // Point the collision checker and A* at the current costmap.
-    _collision_checker.setCostmap(costmap.get());
+    // Point the collision checker and A* at the current costmap (and, for GridMap input, the
+    // per-heading map, which then decides collisions instead of the costmap's centre cell).
+    _collision_checker->setCostmap(costmap.get());
     nav2_costmap_2d::Footprint footprint;  // unused for circular checking
-    _collision_checker.setFootprint(
+    _collision_checker->setFootprint(
       footprint, /*radius=*/ true, static_cast<double>(nav2_smac_planner::INSCRIBED_COST));
-    _a_star->setCollisionChecker(&_collision_checker);
+    _collision_checker->setHeadingMap(heading_map.get(), _heading_conservative);
+    _a_star->setCollisionChecker(_collision_checker.get());
 
     // Start, in A* bin search coordinates.
     float mx_start, my_start, mx_goal, my_goal;
@@ -855,7 +1090,20 @@ private:
           std::chrono::steady_clock::now() - _plan_start).count();
         double time_remaining = _max_planning_time - elapsed;
         auto smoothing_costmap = padCostmapForSmoothing(*costmap);
+        const nav_msgs::msg::Path unsmoothed = heading_map ? plan : nav_msgs::msg::Path();
         _smoother->smooth(plan, smoothing_costmap.get(), time_remaining);
+        // The smoother only checks the 2D costmap, which with a heading map is the most
+        // permissive heading per cell: re-check its poses at their own headings.
+        if (heading_map) {
+          int bad = firstPoseInCollision(plan, *costmap);
+          if (bad >= 0) {
+            RCLCPP_WARN(
+              get_logger(),
+              "Smoothed path pose %d is infeasible at its heading; returning the unsmoothed "
+              "path.", bad);
+            plan = unsmoothed;
+          }
+        }
       }
     } catch (const nav2_core::GoalOccupied & ex) {
       error_code = ComputePathToPose::Result::GOAL_OCCUPIED;
@@ -885,6 +1133,26 @@ private:
     }
 
     return true;
+  }
+
+  // Index of the first pose after the start that the collision checker rejects at its own
+  // heading, or -1. The start is skipped: it is where the robot already is.
+  int firstPoseInCollision(
+    const nav_msgs::msg::Path & plan, const nav2_costmap_2d::Costmap2D & costmap)
+  {
+    for (size_t i = 1; i < plan.poses.size(); ++i) {
+      const auto & p = plan.poses[i].pose;
+      float mx, my;
+      if (!costmap.worldToMapContinuous(p.position.x, p.position.y, mx, my)) {
+        return static_cast<int>(i);
+      }
+      double bin = tf2::getYaw(p.orientation) / _angle_bin_size;
+      bin -= std::floor(bin / _angle_quantizations) * _angle_quantizations;
+      if (_collision_checker->inCollision(mx, my, static_cast<float>(bin), _allow_unknown)) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
   }
 
   unsigned int orientationToBin(double yaw) const
@@ -947,6 +1215,7 @@ private:
   // ----------------------------------------------------------------------- //
   // ROS interfaces
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr _traversability_sub;
+  rclcpp::Subscription<grid_map_msgs::msg::GridMap>::SharedPtr _heading_map_sub;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr _plan_publisher;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr _unsmoothed_plan_publisher;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr _costmap_publisher;
@@ -958,12 +1227,13 @@ private:
 
   // Planner
   std::unique_ptr<nav2_smac_planner::AStarAlgorithm<nav2_smac_planner::NodeHybrid>> _a_star;
-  nav2_smac_planner::GridCollisionChecker _collision_checker;
+  std::unique_ptr<HeadingCollisionChecker> _collision_checker;
   std::unique_ptr<nav2_smac_planner::Smoother> _smoother;
   std::vector<float> _angles;
 
   // Costmap (rebuilt on every traversability message; only the latest is kept)
   std::shared_ptr<nav2_costmap_2d::Costmap2D> _costmap;
+  std::shared_ptr<const HeadingMap> _heading_map;  // GridMap input only; same grid as _costmap
   std::string _global_frame;
   std::mutex _costmap_mutex;
   std::mutex _planning_mutex;
@@ -971,6 +1241,9 @@ private:
 
   // Parameters
   std::string _traversability_topic, _action_name, _robot_base_frame, _traversability_field;
+  bool _heading_input{false};
+  std::string _heading_layer_prefix;
+  bool _heading_conservative{false};
   double _transform_tolerance;
   double _costmap_resolution;
   double _lethal_threshold;

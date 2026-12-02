@@ -128,7 +128,7 @@ class PathFollower(Node):
         self._current_speed = 0.0    # last commanded linear velocity (feedback)
 
         # --- TF -----------------------------------------------------------
-        self._tf_buffer = tf2_ros.Buffer()
+        self._tf_buffer = tf2_ros.Buffer(120)
         self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
 
         self._cmd_pub = self.create_publisher(TwistStamped, self._cmd_topic, 1)
@@ -245,7 +245,7 @@ class PathFollower(Node):
             return path
         try:
             tf = self._tf_buffer.lookup_transform(
-                self._map_frame, source_frame, rclpy.time.Time(),
+                self._map_frame, source_frame, path.header.stamp,
                 timeout=Duration(seconds=0.2))
         except tf2_ros.TransformException as ex:
             raise InvalidPath(

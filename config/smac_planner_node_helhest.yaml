@@ -1,14 +1,22 @@
 smac_planner_node:
   ros__parameters:
     # Interfaces / frames
-    traversability_topic: "/terrain_map"
+    # Input: "pointcloud" (scalar traversability PointCloud2, the costmap section below) or
+    # "heading_gridmap" (terrain_value_field's per-heading feasibility GridMap: layers
+    # heading_00..NN, 0 free / 0.5 unknown / 1 blocked; the robot body is already in it, so
+    # robot_radius and lethal_threshold are unused). For heading_gridmap, `resolution` must equal
+    # the GridMap's and angle_quantization_bins should be a multiple of its heading count.
+    input_type: "heading_gridmap"
+    traversability_topic: "/value_field/feasibility"   # pointcloud: "/terrain_map"
+    heading_layer_prefix: "heading_"
+    heading_conservative: false     # true: a search heading between two map headings needs both free
     action_name: "compute_path_to_pose"
     robot_base_frame: "base_link"
     transform_tolerance: 0.1
 
     # Costmap built from the traversability point cloud
     traversability_field: "traversability"   # PointCloud2 field name (float, 0..1)
-    resolution: 0.15                            # m/cell; must match the grid spacing
+    resolution: 0.15                            # m/cell; must match the grid spacing (heading_gridmap: the GridMap resolution, checked)
     lethal_threshold: 0.9                     # traversability >= this -> lethal obstacle
 
     # Minimum robot-centered costmap rectangle (metres). The costmap is always sized
@@ -34,7 +42,7 @@ smac_planner_node:
     terminal_checking_interval: 5000
     smooth_path: true
     motion_model_for_search: "DUBIN"           # MOORE, VON_NEUMANN, DUBIN, REEDS_SHEPP
-    angle_quantization_bins: 72
+    angle_quantization_bins: 64   # 2x the feasibility map's 32 headings
     goal_heading_mode: "DEFAULT"               # DEFAULT, BIDIRECTIONAL, ALL_DIRECTION
     coarse_search_resolution: 1
     minimum_turning_radius: 0.4
