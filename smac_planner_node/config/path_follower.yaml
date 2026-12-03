@@ -25,6 +25,10 @@ path_follower:
     max_linear_velocity: 1.0
     max_angular_velocity: 1.5
 
+    # Speed cap for FollowPath goals with controller_id "reverse", which are
+    # driven entirely in reverse (send the recorded path in reverse order).
+    max_reverse_velocity: 0.5
+
     # PID gains acting on the heading error to the lookahead point.
     kp: 1.5
     ki: 0.0

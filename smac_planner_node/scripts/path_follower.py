@@ -32,6 +32,13 @@ Two input modes, selected by the ``input_mode`` parameter:
     execution, publishes ``distance_to_goal``/``speed`` feedback every cycle, and
     honours cancel and preemption by a newer goal. Mirrors how a Nav2 controller
     server behaves, so it can be driven by a Nav2 behaviour tree.
+
+    A goal whose ``controller_id`` is ``reverse`` is driven entirely in
+    reverse (negative linear velocity, the robot's rear tracking the path),
+    capped at ``max_reverse_velocity``. Meant for retracing a short, recorded
+    path backwards, e.g. backing out of a doorway the robot just drove into: the
+    client sends the recorded poses in reverse order (current position first).
+    Only pose positions are used, so the poses' orientations do not matter.
 """
 
 import math
@@ -78,6 +85,9 @@ class InvalidPath(Exception):
 _DYNAMIC_PARAM_RANGE = (0.1, 5.0)
 _DYNAMIC_PARAMS = ('lookahead_distance', 'max_linear_velocity', 'max_angular_velocity')
 
+# FollowPath.controller_id that makes the whole path be driven in reverse.
+REVERSE_CONTROLLER_ID = 'reverse'
+
 
 class PathFollower(Node):
     def __init__(self):
@@ -98,6 +108,8 @@ class PathFollower(Node):
             'max_linear_velocity', 1.0, dynamic_descriptor).value
         self._max_angular = self.declare_parameter(
             'max_angular_velocity', 1.5, dynamic_descriptor).value
+        # Speed cap for reverse goals (controller_id == REVERSE_CONTROLLER_ID).
+        self._max_reverse = abs(self.declare_parameter('max_reverse_velocity', 0.5).value)
         self._goal_tolerance = self.declare_parameter('goal_tolerance', 0.15).value
         # PID gains acting on the heading error to the lookahead point.
         self._kp = self.declare_parameter('kp', 1.5).value
@@ -291,8 +303,13 @@ class PathFollower(Node):
         dist_to_goal = math.hypot(goal.x - rx, goal.y - ry)
         return target.pose.position.x, target.pose.position.y, dist_to_goal
 
-    def _compute_command(self, path, pose):
-        """Run one PID step. Returns (TwistStamped, distance_to_goal, goal_reached)."""
+    def _compute_command(self, path, pose, reverse=False):
+        """Run one PID step. Returns (TwistStamped, distance_to_goal, goal_reached).
+
+        With ``reverse`` the robot's rear is steered toward the lookahead point
+        and the linear velocity is negated; the angular law is unchanged, since
+        rotating the body turns its rear the same way as its front.
+        """
         rx, ry, ryaw = pose
         px, py, dist_to_goal = self._find_lookahead(path, rx, ry)
         self._publish_lookahead(path.header.frame_id, px, py)
@@ -300,9 +317,11 @@ class PathFollower(Node):
         if dist_to_goal <= self._goal_tolerance:
             return TwistStamped(), dist_to_goal, True
 
-        # Heading error toward the lookahead point, in the robot frame.
+        # Heading error toward the lookahead point, measured from the robot's
+        # direction of travel (its rear when reversing).
+        travel_yaw = normalize_angle(ryaw + math.pi) if reverse else ryaw
         desired_yaw = math.atan2(py - ry, px - rx)
-        error = normalize_angle(desired_yaw - ryaw)
+        error = normalize_angle(desired_yaw - travel_yaw)
 
         now = self.get_clock().now()
         dt = 1.0 / self._control_hz
@@ -324,9 +343,12 @@ class PathFollower(Node):
 
         # Full speed when aligned, reduced for large heading error, ramped down
         # as the goal is approached.
-        linear = self._max_linear * max(0.0, math.cos(error))
-        linear = min(linear, self._max_linear * (dist_to_goal / self._lookahead))
-        linear = max(0.0, min(self._max_linear, linear))
+        max_linear = self._max_reverse if reverse else self._max_linear
+        linear = max_linear * max(0.0, math.cos(error))
+        linear = min(linear, max_linear * (dist_to_goal / self._lookahead))
+        linear = max(0.0, min(max_linear, linear))
+        if reverse:
+            linear = -linear
 
         cmd = TwistStamped()
         cmd.header.frame_id = "base_link"
@@ -414,8 +436,10 @@ class PathFollower(Node):
     def _follow_path(self, goal_handle):
         result = FollowPath.Result()
         path = goal_handle.request.path
+        reverse = goal_handle.request.controller_id == REVERSE_CONTROLLER_ID
         self.get_logger().info(
-            f'Received a goal with {len(path.poses)} poses, begin computing control.')
+            f'Received a goal with {len(path.poses)} poses'
+            f'{" (reverse)" if reverse else ""}, begin computing control.')
 
         period = 1.0 / self._control_hz
         tf_fail_start = None
@@ -462,7 +486,7 @@ class PathFollower(Node):
                     reached = False
                 else:
                     tf_fail_start = None
-                    cmd, dist_to_goal, reached = self._compute_command(path, pose)
+                    cmd, dist_to_goal, reached = self._compute_command(path, pose, reverse)
                     self._publish_cmd(cmd)
 
                 feedback = FollowPath.Feedback()
