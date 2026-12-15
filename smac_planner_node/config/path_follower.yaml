@@ -25,6 +25,16 @@ path_follower:
     max_linear_velocity: 1.0
     max_angular_velocity: 1.5
 
+    # Arrival ramp (runtime-configurable too). Higher-level nodes usually treat
+    # the goal as reached goal_reached_distance before the path end and send the
+    # next goal, so the speed cap ramps linearly from full speed at
+    # goal_reached_distance + ramp_distance down to ramp_min_velocity at
+    # goal_reached_distance, and stays there until goal_tolerance if no new goal
+    # arrives. goal_reached_distance: 0 + ramp_min_velocity: 0 = ramp to a stop.
+    goal_reached_distance: 2.0
+    ramp_distance: 2.0
+    ramp_min_velocity: 0.3
+
     # Speed cap for FollowPath goals with controller_id "reverse", which are
     # driven entirely in reverse (send the recorded path in reverse order).
     max_reverse_velocity: 0.5

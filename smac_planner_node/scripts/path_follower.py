@@ -18,8 +18,17 @@
 The controller looks up the robot pose via TF, picks a lookahead point a fixed
 distance ahead along the path, and drives toward it. A PID on the heading error
 to that lookahead point produces the angular velocity; the linear velocity is a
-capped forward command, reduced when the heading error is large or the goal is
-near.
+capped forward command, reduced when the heading error is large and ramped
+down near the goal.
+
+Arrival ramp: higher-level nodes typically consider a goal reached some
+``goal_reached_distance`` before the actual end of the path (and then send the
+next one), so the speed cap is ramped linearly from the full speed at
+``goal_reached_distance + ramp_distance`` from the path end down to
+``ramp_min_velocity`` at ``goal_reached_distance``, and held there until the
+path end (``goal_tolerance``) if no new goal arrives. With
+``goal_reached_distance: 0``, ``ramp_min_velocity: 0`` this is a plain ramp to
+a stop at the path end.
 
 Two input modes, selected by the ``input_mode`` parameter:
 
@@ -81,9 +90,17 @@ class InvalidPath(Exception):
     """The requested path is empty or otherwise unusable."""
 
 
-# Runtime-configurable parameters, and the value each one must stay within.
-_DYNAMIC_PARAM_RANGE = (0.1, 5.0)
-_DYNAMIC_PARAMS = ('lookahead_distance', 'max_linear_velocity', 'max_angular_velocity')
+# Runtime-configurable parameters: name -> (mirroring attribute, default,
+# (min, max) the value must stay within).
+_DYNAMIC_PARAMS = {
+    'lookahead_distance': ('_lookahead', 1.0, (0.1, 5.0)),
+    'max_linear_velocity': ('_max_linear', 1.0, (0.1, 5.0)),
+    'max_angular_velocity': ('_max_angular', 1.5, (0.1, 5.0)),
+    # Arrival ramp (see module docstring / _speed_cap).
+    'goal_reached_distance': ('_goal_reached_distance', 0.0, (0.0, 50.0)),
+    'ramp_distance': ('_ramp_distance', 1.0, (0.0, 50.0)),
+    'ramp_min_velocity': ('_ramp_min_velocity', 0.0, (0.0, 5.0)),
+}
 
 # FollowPath.controller_id that makes the whole path be driven in reverse.
 REVERSE_CONTROLLER_ID = 'reverse'
@@ -95,19 +112,17 @@ class PathFollower(Node):
 
         # --- Parameters ---------------------------------------------------
         self._control_hz = self.declare_parameter('control_frequency', 20.0).value
-        # lookahead_distance, max_linear_velocity and max_angular_velocity are
-        # runtime-configurable (see _on_parameter_change); the descriptor's range
-        # is just for introspection tools (e.g. rqt_reconfigure) - the range is
-        # actually enforced by hand in the callback.
-        dynamic_descriptor = ParameterDescriptor(
-            floating_point_range=[FloatingPointRange(
-                from_value=_DYNAMIC_PARAM_RANGE[0], to_value=_DYNAMIC_PARAM_RANGE[1])])
-        self._lookahead = self.declare_parameter(
-            'lookahead_distance', 1.0, dynamic_descriptor).value
-        self._max_linear = self.declare_parameter(
-            'max_linear_velocity', 1.0, dynamic_descriptor).value
-        self._max_angular = self.declare_parameter(
-            'max_angular_velocity', 1.5, dynamic_descriptor).value
+        # _DYNAMIC_PARAMS are runtime-configurable (see _on_parameter_change);
+        # the descriptor's range is just for introspection tools (e.g.
+        # rqt_reconfigure) - the range is actually enforced by hand in the
+        # callback, and at startup here.
+        for name, (attr, default, (low, high)) in _DYNAMIC_PARAMS.items():
+            descriptor = ParameterDescriptor(
+                floating_point_range=[FloatingPointRange(from_value=low, to_value=high)])
+            value = float(self.declare_parameter(name, default, descriptor).value)
+            if not low <= value <= high:
+                raise ValueError(f"'{name}' must be between {low} and {high} (got {value}).")
+            setattr(self, attr, value)
         # Speed cap for reverse goals (controller_id == REVERSE_CONTROLLER_ID).
         self._max_reverse = abs(self.declare_parameter('max_reverse_velocity', 0.5).value)
         self._goal_tolerance = self.declare_parameter('goal_tolerance', 0.15).value
@@ -146,13 +161,6 @@ class PathFollower(Node):
         self._cmd_pub = self.create_publisher(TwistStamped, self._cmd_topic, 1)
         self._lookahead_pub = self.create_publisher(PoseStamped, self._lookahead_topic, 1)
 
-        # Maps each dynamically-configurable parameter name to the instance
-        # attribute that mirrors it.
-        self._dynamic_param_attrs = {
-            'lookahead_distance': '_lookahead',
-            'max_linear_velocity': '_max_linear',
-            'max_angular_velocity': '_max_angular',
-        }
         self.add_on_set_parameters_callback(self._on_parameter_change)
 
         if self._input_mode == 'topic':
@@ -169,7 +177,7 @@ class PathFollower(Node):
         self.get_logger().info(
             f"path_follower [topic mode]: '{self._plan_topic}' -> '{self._cmd_topic}' "
             f"at {self._control_hz:.0f} Hz, lookahead={self._lookahead:.2f} m, "
-            f"max_linear={self._max_linear:.2f} m/s.")
+            f"max_linear={self._max_linear:.2f} m/s, {self._ramp_info()}.")
 
     def _setup_action_mode(self):
         # Serialises goal execution: a preempting goal waits here until the
@@ -194,31 +202,38 @@ class PathFollower(Node):
         self.get_logger().info(
             f"path_follower [action mode]: serving '{self._action_name}' -> "
             f"'{self._cmd_topic}' at {self._control_hz:.0f} Hz, "
-            f"lookahead={self._lookahead:.2f} m, max_linear={self._max_linear:.2f} m/s.")
+            f"lookahead={self._lookahead:.2f} m, max_linear={self._max_linear:.2f} m/s, "
+            f"{self._ramp_info()}.")
+
+    def _ramp_info(self):
+        start = self._goal_reached_distance + self._ramp_distance
+        return (f"arrival ramp {start:.2f} -> {self._goal_reached_distance:.2f} m "
+                f"to {self._ramp_min_velocity:.2f} m/s")
 
     # -- dynamic parameters --------------------------------------------------
     def _on_parameter_change(self, params):
         """Validate and apply changes to the runtime-configurable parameters.
 
-        Rejects the whole batch if any of lookahead_distance, max_linear_velocity
-        or max_angular_velocity falls outside _DYNAMIC_PARAM_RANGE, and logs an
-        "old -> new" line for each one actually applied.
+        Rejects the whole batch if any of _DYNAMIC_PARAMS falls outside its
+        range, and logs an "old -> new" line for each one actually applied.
         """
-        low, high = _DYNAMIC_PARAM_RANGE
         for param in params:
-            if param.name in self._dynamic_param_attrs and not (low <= param.value <= high):
+            if param.name not in _DYNAMIC_PARAMS:
+                continue
+            _, _, (low, high) = _DYNAMIC_PARAMS[param.name]
+            if not (low <= param.value <= high):
                 return SetParametersResult(
                     successful=False,
                     reason=(f"'{param.name}' must stay between {low} and {high} "
                             f"(got {param.value})."))
 
         for param in params:
-            attr = self._dynamic_param_attrs.get(param.name)
-            if attr is None:
+            if param.name not in _DYNAMIC_PARAMS:
                 continue
+            attr = _DYNAMIC_PARAMS[param.name][0]
             old_value = getattr(self, attr)
             self.get_logger().info(f'{param.name}: {old_value} -> {param.value}')
-            setattr(self, attr, param.value)
+            setattr(self, attr, float(param.value))
 
         return SetParametersResult(successful=True)
 
@@ -303,6 +318,21 @@ class PathFollower(Node):
         dist_to_goal = math.hypot(goal.x - rx, goal.y - ry)
         return target.pose.position.x, target.pose.position.y, dist_to_goal
 
+    def _speed_cap(self, dist_to_goal, max_linear):
+        """Arrival-ramp speed cap at ``dist_to_goal`` from the path end.
+
+        ``max_linear`` beyond goal_reached_distance + ramp_distance, linearly
+        down to ramp_min_velocity at goal_reached_distance, held at
+        ramp_min_velocity closer than that.
+        """
+        min_linear = min(self._ramp_min_velocity, max_linear)
+        into_ramp = dist_to_goal - self._goal_reached_distance
+        if into_ramp <= 0.0:
+            return min_linear
+        if into_ramp >= self._ramp_distance:
+            return max_linear
+        return min_linear + (max_linear - min_linear) * into_ramp / self._ramp_distance
+
     def _compute_command(self, path, pose, reverse=False):
         """Run one PID step. Returns (TwistStamped, distance_to_goal, goal_reached).
 
@@ -341,11 +371,11 @@ class PathFollower(Node):
         self._prev_error = error
         self._prev_time = now
 
-        # Full speed when aligned, reduced for large heading error, ramped down
-        # as the goal is approached.
+        # Full speed when aligned, reduced for large heading error, capped by
+        # the arrival ramp as the goal is approached.
         max_linear = self._max_reverse if reverse else self._max_linear
         linear = max_linear * max(0.0, math.cos(error))
-        linear = min(linear, max_linear * (dist_to_goal / self._lookahead))
+        linear = min(linear, self._speed_cap(dist_to_goal, max_linear))
         linear = max(0.0, min(max_linear, linear))
         if reverse:
             linear = -linear
