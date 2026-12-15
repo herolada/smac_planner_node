@@ -155,7 +155,7 @@ class PathFollower(Node):
         self._current_speed = 0.0    # last commanded linear velocity (feedback)
 
         # --- TF -----------------------------------------------------------
-        self._tf_buffer = tf2_ros.Buffer(120)
+        self._tf_buffer = tf2_ros.Buffer(Duration(seconds=120.0))
         self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
 
         self._cmd_pub = self.create_publisher(TwistStamped, self._cmd_topic, 1)
