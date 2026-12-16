@@ -14,6 +14,12 @@ path_follower:
     # Topics
     cmd_vel_topic: "cmd_vel"
     lookahead_topic: "lookahead_pose"
+    # IMU for upside-down detection: with upside_down_inverse, while
+    # |roll| > upside_down_roll_threshold (degrees), all published cmd_vel
+    # components are sign-inverted. Warns at startup if map_frame != base_frame.
+    upside_down_inverse: false
+    imu_topic: "/imu/data"
+    upside_down_roll_threshold: 160.0
 
     control_frequency: 20.0
     goal_tolerance: 0.15

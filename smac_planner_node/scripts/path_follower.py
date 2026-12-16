@@ -48,6 +48,15 @@ Two input modes, selected by the ``input_mode`` parameter:
     path backwards, e.g. backing out of a doorway the robot just drove into: the
     client sends the recorded poses in reverse order (current position first).
     Only pose positions are used, so the poses' orientations do not matter.
+
+Upside-down driving (only with ``upside_down_inverse: true``; a warning is
+logged at startup if ``map_frame`` differs from ``base_frame``, as that
+combination might be counterproductive when upside down): the roll from the
+IMU (``imu_topic``) is monitored, and
+while ``abs(roll)`` exceeds ``upside_down_roll_threshold`` (degrees) the robot is
+considered upside down and every published ``cmd_vel`` has all its components
+sign-inverted. The controller itself is unaware of this; the inversion is
+applied right before publishing.
 """
 
 import math
@@ -60,6 +69,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 
 from rcl_interfaces.msg import FloatingPointRange, ParameterDescriptor, SetParametersResult
 
@@ -68,7 +78,18 @@ import tf2_geometry_msgs  # noqa: F401 - registers PoseStamped transform support
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav2_msgs.action import FollowPath
 from nav_msgs.msg import Path
+from sensor_msgs.msg import Imu
 from std_msgs.msg import Float32
+
+
+def rpy_from_quaternion(q):
+    """Return (roll, pitch, yaw) in radians of a geometry_msgs/Quaternion."""
+    sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z)
+    cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
+    roll = math.atan2(sinr_cosp, cosr_cosp)
+    sinp = max(-1.0, min(1.0, 2.0 * (q.w * q.y - q.z * q.x)))
+    pitch = math.asin(sinp)
+    return roll, pitch, yaw_from_quaternion(q)
 
 
 def yaw_from_quaternion(q):
@@ -140,6 +161,15 @@ class PathFollower(Node):
         self._lookahead_topic = self.declare_parameter('lookahead_topic', 'lookahead_pose').value
         self._path_safety_topic = self.declare_parameter('path_safety_topic', 'path_safety').value
         self._path_safety = None
+        # IMU used to detect the robot being upside down (|roll| > threshold),
+        # in which case all published cmd_vel components are sign-inverted.
+        # Only active with upside_down_inverse.
+        self._upside_down_inverse = bool(
+            self.declare_parameter('upside_down_inverse', False).value)
+        self._imu_topic = self.declare_parameter('imu_topic', '/imu/data').value
+        self._upside_down_roll = math.radians(
+            self.declare_parameter('upside_down_roll_threshold', 160.0).value)
+        self._upside_down = False
 
         # 'topic' -> subscribe to plan_topic; 'action' -> serve FollowPath.
         self._input_mode = self.declare_parameter('input_mode', 'action').value
@@ -166,6 +196,15 @@ class PathFollower(Node):
         self._lookahead_pub = self.create_publisher(PoseStamped, self._lookahead_topic, 1)
 
         self._path_safety_pub = self.create_subscription(Float32, self._path_safety_topic, self._path_safety_cb, 1)
+        if self._upside_down_inverse:
+            self._imu_sub = self.create_subscription(
+                Imu, self._imu_topic, self._imu_cb, qos_profile_sensor_data)
+            if self._map_frame != self._base_frame:
+                self.get_logger().warning(
+                    f"upside_down_inverse is enabled with map_frame "
+                    f"'{self._map_frame}' != base_frame '{self._base_frame}': "
+                    f"this combination might be counterproductive when the "
+                    f"robot is upside down.")
 
         self.add_on_set_parameters_callback(self._on_parameter_change)
 
@@ -176,6 +215,16 @@ class PathFollower(Node):
 
     def _path_safety_cb(self, msg):
         self._path_safety = msg.data
+
+    def _imu_cb(self, msg):
+        roll, _, _ = rpy_from_quaternion(msg.orientation)
+        upside_down = abs(roll) > self._upside_down_roll
+        if upside_down != self._upside_down:
+            self.get_logger().warning(
+                f'Robot is {"UPSIDE DOWN" if upside_down else "upright again"} '
+                f'(roll {math.degrees(roll):.1f} deg); cmd_vel signs '
+                f'{"inverted" if upside_down else "restored"}.')
+        self._upside_down = upside_down
 
     # -- mode setup --------------------------------------------------------
     def _setup_topic_mode(self):
@@ -404,7 +453,11 @@ class PathFollower(Node):
         return min(self._max_linear, self._min_linear_velocity_after_safety_limitations + (self._max_linear - self._min_linear_velocity_after_safety_limitations) * self._path_safety)
 
     def _publish_cmd(self, cmd):
+        # Feedback reports the controller's speed along the path, pre-inversion.
         self._current_speed = cmd.twist.linear.x
+        if self._upside_down:
+            for vec in (cmd.twist.linear, cmd.twist.angular):
+                vec.x, vec.y, vec.z = -vec.x, -vec.y, -vec.z
         self._cmd_pub.publish(cmd)
 
     def _publish_stop(self):
