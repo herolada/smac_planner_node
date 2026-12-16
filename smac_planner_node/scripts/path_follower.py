@@ -68,6 +68,7 @@ import tf2_geometry_msgs  # noqa: F401 - registers PoseStamped transform support
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav2_msgs.action import FollowPath
 from nav_msgs.msg import Path
+from std_msgs.msg import Float32
 
 
 def yaw_from_quaternion(q):
@@ -93,9 +94,9 @@ class InvalidPath(Exception):
 # Runtime-configurable parameters: name -> (mirroring attribute, default,
 # (min, max) the value must stay within).
 _DYNAMIC_PARAMS = {
-    'lookahead_distance': ('_lookahead', 1.0, (0.1, 5.0)),
-    'max_linear_velocity': ('_max_linear', 1.0, (0.1, 5.0)),
-    'max_angular_velocity': ('_max_angular', 1.5, (0.1, 5.0)),
+    'lookahead_distance': ('_lookahead', 1.0, (0.0, 5.0)),
+    'max_linear_velocity': ('_max_linear', 1.0, (0.0, 5.0)),
+    'max_angular_velocity': ('_max_angular', 1.5, (0.0, 5.0)),
     # Arrival ramp (see module docstring / _speed_cap).
     'goal_reached_distance': ('_goal_reached_distance', 0.0, (0.0, 50.0)),
     'ramp_distance': ('_ramp_distance', 1.0, (0.0, 50.0)),
@@ -134,9 +135,12 @@ class PathFollower(Node):
         self._base_frame = self.declare_parameter('base_frame', 'base_link').value
         # Fixed frame every incoming path is transformed into on arrival, so the
         # robot's progress along it can be tracked as it moves.
-        self._map_frame = self.declare_parameter('map_frame', 'odom_odin').value
+        self._map_frame = self.declare_parameter('map_frame', 'FP_ENU0').value
         self._cmd_topic = self.declare_parameter('cmd_vel_topic', 'cmd_vel').value
         self._lookahead_topic = self.declare_parameter('lookahead_topic', 'lookahead_pose').value
+        self._path_safety_topic = self.declare_parameter('path_safety_topic', 'path_safety').value
+        self._path_safety = None
+
         # 'topic' -> subscribe to plan_topic; 'action' -> serve FollowPath.
         self._input_mode = self.declare_parameter('input_mode', 'action').value
         self._plan_topic = self.declare_parameter('plan_topic', 'plan').value
@@ -155,11 +159,13 @@ class PathFollower(Node):
         self._current_speed = 0.0    # last commanded linear velocity (feedback)
 
         # --- TF -----------------------------------------------------------
-        self._tf_buffer = tf2_ros.Buffer(Duration(seconds=120.0))
+        self._tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=120.0))
         self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
 
         self._cmd_pub = self.create_publisher(TwistStamped, self._cmd_topic, 1)
         self._lookahead_pub = self.create_publisher(PoseStamped, self._lookahead_topic, 1)
+
+        self._path_safety_pub = self.create_subscription(Float32, self._path_safety_topic, self._path_safety_cb, 1)
 
         self.add_on_set_parameters_callback(self._on_parameter_change)
 
@@ -167,6 +173,9 @@ class PathFollower(Node):
             self._setup_topic_mode()
         else:
             self._setup_action_mode()
+
+    def _path_safety_cb(self, msg):
+        self._path_safety = msg.data
 
     # -- mode setup --------------------------------------------------------
     def _setup_topic_mode(self):
@@ -184,8 +193,9 @@ class PathFollower(Node):
         # outgoing loop has exited, so only one control loop ever runs.
         self._exec_lock = threading.Lock()
         self._goal_lock = threading.Lock()
-        self._active_goal = None
-        self._preempt_requested = False
+        # Newest accepted goal; any other goal is superseded by it. _exec_lock
+        # is not FIFO, so waiting goals may get it in any order.
+        self._latest_goal = None
 
         # Reentrant group + MultiThreadedExecutor so a new goal can be accepted
         # while the current goal's blocking control loop is still running.
@@ -381,11 +391,17 @@ class PathFollower(Node):
             linear = -linear
 
         cmd = TwistStamped()
-        cmd.header.frame_id = "base_link"
+        cmd.header.frame_id = self._base_frame  #"base_link"
         cmd.header.stamp = self.get_clock().now().to_msg()
         cmd.twist.linear.x = linear
         cmd.twist.angular.z = angular
         return cmd, dist_to_goal, False
+
+    def _path_safety_limitations(self):
+        if self._path_safety is None:
+            self.get_logger().warning("NO PATH SAFETY RECEIVED, RUNNING AT MAX LINEAR VEL", throttle_duration_sec=0.5)
+            return self._max_linear
+        return min(self._max_linear, self._min_linear_velocity_after_safety_limitations + (self._max_linear - self._min_linear_velocity_after_safety_limitations) * self._path_safety)
 
     def _publish_cmd(self, cmd):
         self._current_speed = cmd.twist.linear.x
@@ -441,9 +457,9 @@ class PathFollower(Node):
 
     def _handle_accepted_callback(self, goal_handle):
         with self._goal_lock:
-            if self._active_goal is not None and self._active_goal.is_active:
+            if self._latest_goal is not None and self._latest_goal.is_active:
                 self.get_logger().info('New goal preempting current.')
-                self._preempt_requested = True
+            self._latest_goal = goal_handle
         # Non-blocking: schedules _execute_callback on the executor. It will
         # block on _exec_lock until the preempted loop has exited.
         goal_handle.execute()
@@ -453,15 +469,7 @@ class PathFollower(Node):
 
     def _execute_callback(self, goal_handle):
         with self._exec_lock:
-            with self._goal_lock:
-                self._active_goal = goal_handle
-                self._preempt_requested = False
-            try:
-                return self._follow_path(goal_handle)
-            finally:
-                with self._goal_lock:
-                    if self._active_goal is goal_handle:
-                        self._active_goal = None
+            return self._follow_path(goal_handle)
 
     def _follow_path(self, goal_handle):
         result = FollowPath.Result()
@@ -496,7 +504,7 @@ class PathFollower(Node):
                     return result
 
                 with self._goal_lock:
-                    preempted = self._preempt_requested
+                    preempted = self._latest_goal is not goal_handle
                 if preempted:
                     # Don't stop: the incoming goal takes over immediately.
                     goal_handle.abort()

@@ -20,10 +20,10 @@ path_follower:
     # How long TF may fail continuously before a goal is aborted (action mode only).
     tf_failure_timeout: 1.0
 
-    # Runtime-configurable (ros2 param set), must stay within [0.1, 5.0]:
-    lookahead_distance: 1.0
-    max_linear_velocity: 1.0
-    max_angular_velocity: 1.5
+    # Runtime-configurable (ros2 param set), must stay within [0.0, 5.0]:
+    lookahead_distance: 2.5
+    max_linear_velocity: 1.5
+    max_angular_velocity: 1.3
 
     # Arrival ramp (runtime-configurable too). Higher-level nodes usually treat
     # the goal as reached goal_reached_distance before the path end and send the
@@ -31,8 +31,8 @@ path_follower:
     # goal_reached_distance + ramp_distance down to ramp_min_velocity at
     # goal_reached_distance, and stays there until goal_tolerance if no new goal
     # arrives. goal_reached_distance: 0 + ramp_min_velocity: 0 = ramp to a stop.
-    goal_reached_distance: 2.0
-    ramp_distance: 2.0
+    goal_reached_distance: 1.3
+    ramp_distance: 2.5
     ramp_min_velocity: 0.3
 
     # Speed cap for FollowPath goals with controller_id "reverse", which are

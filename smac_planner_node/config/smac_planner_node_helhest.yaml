@@ -1,5 +1,7 @@
 smac_planner_node:
   ros__parameters:
+    use_sim_time: false
+
     # Interfaces / frames
     # Input: "pointcloud" (scalar traversability PointCloud2, the costmap section below) or
     # "heading_gridmap" (terrain_value_field's per-heading feasibility GridMap: layers
@@ -18,6 +20,8 @@ smac_planner_node:
     traversability_field: "traversability"   # PointCloud2 field name (float, 0..1)
     resolution: 0.15                            # m/cell; must match the grid spacing (heading_gridmap: the GridMap resolution, checked)
     lethal_threshold: 0.9                     # traversability >= this -> lethal obstacle
+    resolution: 0.15                            # m/cell; must match the grid spacing
+    lethal_threshold: 0.7                     # traversability >= this -> lethal obstacle
 
     # Minimum robot-centered costmap rectangle (metres). The costmap is always sized
     # dynamically to enclose the incoming cloud's XY extent; if costmap_width/height are
@@ -33,20 +37,20 @@ smac_planner_node:
     robot_radius: 0.3
 
     # Hybrid-A* search (mirrors nav2_smac_planner SmacPlannerHybrid defaults)
-    tolerance: 2.0
+    tolerance: 0.0
     start_in_bounds_dist: 4.0
     goal_in_bounds_dist: 4.0
     allow_unknown: true
     max_iterations: 1000000
     max_on_approach_iterations: 1000
-    terminal_checking_interval: 5000
+    terminal_checking_interval: 1000
     smooth_path: true
     motion_model_for_search: "DUBIN"           # MOORE, VON_NEUMANN, DUBIN, REEDS_SHEPP
     angle_quantization_bins: 64   # 2x the feasibility map's 32 headings
-    goal_heading_mode: "DEFAULT"               # DEFAULT, BIDIRECTIONAL, ALL_DIRECTION
+    goal_heading_mode: "ALL_DIRECTION"               # DEFAULT, BIDIRECTIONAL, ALL_DIRECTION
     coarse_search_resolution: 1
-    minimum_turning_radius: 0.4
-    reverse_penalty: 2.0
+    minimum_turning_radius: 0.6
+    reverse_penalty: 9999.0
     change_penalty: 0.0
     non_straight_penalty: 1.2
     cost_penalty: 2.0
@@ -59,7 +63,7 @@ smac_planner_node:
     downsample_obstacle_heuristic: true
     allow_primitive_interpolation: false
     cache_obstacle_heuristic: false
-    max_planning_time: 5.0
+    max_planning_time: 1.0
     lookup_table_size: 20.0
 
     # Path smoother
